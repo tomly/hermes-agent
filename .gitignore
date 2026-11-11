@@ -32,6 +32,11 @@ compose.hermes.local.yml
 export*
 __pycache__/model_tools.cpython-310.pyc
 __pycache__/web_tools.cpython-310.pyc
+# Runtime junk: a hermes invocation with cwd=repo root can materialize a
+# stray runtime home here (SOUL.md + empty cache dirs, seen 2026-11-07).
+# Never tracked; it must not dirty the working tree (hermes update refuses
+# to move branches when the tree is dirty).
+/owned/
 logs/
 data/
 # Bundled community plugin index seed (shipped as package data) — the bare
