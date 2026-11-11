@@ -254,3 +254,91 @@ def test_ladder_reruns_do_not_spend_extra_repeat_budget(tmp_cron_home, monkeypat
     assert held == [True, True, True, False]
     # But a rung whose limit was edited down to the count does retire the job: send its notice.
     assert not ur.will_retry(dict(runs[1], repeat={"times": 1, "completed": 1}))
+
+
+def test_no_reply_fallback_chain_runtimeerror_is_unreachable(tmp_cron_home):
+    """Bug #1437 regression: when ALL providers in the fallback chain fail (e.g. because
+    ALL_PROXY points to a dead SOCKS5 port), the turn terminates with a RuntimeError
+    whose message contains the "No reply" / "fallback chain" explainer text.  The run
+    made zero completed API calls, so it is spend-neutral and eligible for the re-run
+    ladder — but the pre-fix ``is_model_unreachable_failure`` only checked
+    ``_is_transient_provider_resolve_error``, which does not match a bare RuntimeError.
+    This locked out the 5/15/30 min automatic re-run, and the daily reflection was
+    silently lost (2026-10-20 designer-daily-reflection gap).
+
+    Locks:
+      - RuntimeError with "No reply" explainer text + zero API calls => unreachable
+      - RuntimeError with "fallback chain" text + zero API calls => unreachable
+      - Same messages with non-zero API calls => NOT unreachable (has side effects)
+      - Unrelated RuntimeError with similar wording but not the specific pattern => NOT unreachable
+    """
+    zero_spend = SimpleNamespace(session_api_calls=0)
+    spent = SimpleNamespace(session_api_calls=3)
+
+    # The exact RuntimeError the cron scheduler raises via _final_response_from_result
+    no_reply_exc = RuntimeError(
+        "⚠️ No reply: every provider in the fallback chain kept failing over, "
+        "so the turn stopped instead of retrying forever. Send `continue` or switch provider."
+    )
+    fallback_chain_exc = RuntimeError(
+        "RuntimeError: ⚠️ No reply: every provider in the fallback chain kept failing over"
+    )
+
+    # Both should be classified as model-unreachable at zero spend
+    assert ur.is_model_unreachable_failure(no_reply_exc, zero_spend) is True
+    assert ur.is_model_unreachable_failure(fallback_chain_exc, zero_spend) is True
+    # Without agent (None) — same result (session_api_calls defaults to 0)
+    assert ur.is_model_unreachable_failure(no_reply_exc) is True
+
+    # With API spend, these are NOT model-unreachable (side effects may exist)
+    assert ur.is_model_unreachable_failure(no_reply_exc, spent) is False
+    assert ur.is_model_unreachable_failure(fallback_chain_exc, spent) is False
+
+    # Unrelated RuntimeError that merely mentions "reply" but not the specific pattern
+    assert ur.is_model_unreachable_failure(
+        RuntimeError("The API replied with an error code 500")) is False
+    assert ur.is_model_unreachable_failure(
+        RuntimeError("Chain of thought was interrupted")) is False
+
+    # The classified failure drives the real bookkeeping ladder
+    job_id = create_job("designer-daily-reflection", "every 24h")["id"]
+    now = datetime.now(UTC)
+    for i, delay in enumerate(ur.RETRY_DELAYS_SECONDS):
+        assert mark_job_run(
+            job_id, False,
+            "RuntimeError: ⚠️ No reply: every provider in the fallback chain kept failing over",
+            model_unreachable=True,
+        )
+        j = get_job(job_id)
+        nxt = datetime.fromisoformat(j["next_run_at"])
+        assert timedelta(0) < nxt - now <= timedelta(seconds=delay + 120), (
+            f"attempt {i}: expected retry ~{delay}s out, got {nxt - now}")
+        assert j[ur.STATE_KEY]["attempt"] == i + 1
+
+
+def test_unsupportedprotocol_and_proxyerror_are_transient():
+    """Bug #1437: httpx raises ``UnsupportedProtocol`` when ALL_PROXY points to a SOCKS5
+    proxy without python-socks installed, and ``ProxyError`` for proxy-tunnel failures.
+    These must be recognised as transient network errors by the preflight classifier
+    so the unreachable-model re-run ladder engages."""
+    from cron.scheduler_preflight import _is_transient_provider_resolve_error
+
+    # UnsupportedProtocol: raised by httpx when proxy protocol is unsupported
+    exc_up = _make_exc("UnsupportedProtocol", "No supported protocol for socks5://127.0.0.1:10020")
+    assert _is_transient_provider_resolve_error(exc_up) is True
+
+    # ProxyError: raised by httpx/aiohttp for proxy-level failures
+    exc_proxy = _make_exc("ProxyError", "Tunnel connection failed: 407 Proxy Authentication Required")
+    assert _is_transient_provider_resolve_error(exc_proxy) is True
+
+    # Existing types still work
+    assert _is_transient_provider_resolve_error(
+        _make_exc("APIConnectionError", "Connection error.")) is True
+    assert _is_transient_provider_resolve_error(
+        _make_exc("ValueError", "bad input")) is False
+
+
+def _make_exc(type_name: str, message: str) -> BaseException:
+    """Create an exception with the given type name for classifier testing."""
+    exc_cls = type(type_name, (Exception,), {})
+    return exc_cls(message)

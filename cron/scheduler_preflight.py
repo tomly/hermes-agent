@@ -31,7 +31,11 @@ _TRANSIENT_NET_EXC_NAMES = frozenset({
     "APIConnectionError", "APITimeoutError",
     "ConnectError", "ConnectTimeout", "ReadTimeout", "WriteTimeout", "PoolTimeout", "NetworkError",
     "TimeoutException", "ClientConnectorError", "ClientConnectorDNSError", "ServerTimeoutError",
-    "ClientOSError"})
+    "ClientOSError",
+    # Bug #1437: httpx raises UnsupportedProtocol when ALL_PROXY points to a SOCKS5 proxy
+    # but python-socks is not installed (the 2026-10-20 incident). ProxyError covers
+    # httpx/aiohttp proxy-specific failures (tunnel refused, auth rejected).
+    "UnsupportedProtocol", "ProxyError"})
 _DNS_FAILURE_NEEDLES = ("nodename nor servname", "name or service not known")
 _TRANSIENT_OSERROR_NEEDLES = _DNS_FAILURE_NEEDLES + (
     "temporary failure in name resolution", "network is unreachable")

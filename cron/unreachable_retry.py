@@ -69,12 +69,30 @@ def retry_enabled(cfg: Optional[dict] = None, *, interrupted: bool = False) -> b
 
 def is_model_unreachable_failure(exc: BaseException, agent: Any = None) -> bool:
     """True when *exc* is a transient network/DNS failure and *agent* (may be ``None``)
-    never completed a model call — the run consumed nothing and executed nothing."""
+    never completed a model call — the run consumed nothing and executed nothing.
+
+    Bug #1437 (2026-10-20 incident): when ALL_PROXY points to a dead SOCKS5 port,
+    every provider in the fallback chain fails and the turn terminates with a
+    RuntimeError whose message starts with the "⚠️ No reply" explainer.  Zero API
+    calls were completed, so this is spend-neutral and eligible for the re-run
+    ladder — but the bare RuntimeError is not a DNS/transport type, so
+    ``_is_transient_provider_resolve_error`` alone misses it.  Detect the pattern
+    here as a second gate.
+    """
     if int(getattr(agent, "session_api_calls", 0) or 0) > 0:
         return False
     from cron.scheduler_preflight import _is_transient_provider_resolve_error
 
-    return _is_transient_provider_resolve_error(exc)
+    if _is_transient_provider_resolve_error(exc):
+        return True
+    # Second gate: "No reply" / fallback-chain-exhausted RuntimeError with zero
+    # API calls.  The turn finalizer raises RuntimeError(explainer_text) when the
+    # loop exits via all_retries_exhausted_no_response or
+    # rebuilt_restart_limit_exceeded; both mean the model was never reached.
+    msg = str(exc).lower()
+    if isinstance(exc, RuntimeError) and ("no reply" in msg or "fallback chain" in msg):
+        return True
+    return False
 
 
 def _ladder_applies(job: dict[str, Any], *, interrupted: bool = False) -> bool:
