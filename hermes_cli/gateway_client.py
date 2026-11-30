@@ -297,17 +297,24 @@ async def connect_gateway(endpoint=None, subject=None):
         endpoint = result.endpoint
         ticket = await asyncio.to_thread(_session_ticket, home, endpoint)
         url, protocols = gateway_ws_target(endpoint, ticket)
+    # Dial + upgrade only: the caller's body runs OUTSIDE this conversion, so its own
+    # OSError/TimeoutError (an RPC deadline, a mid-turn socket error) is never rewritten into a
+    # "connection failed" refusal — the owner may already have taken the caller's work (an
+    # admission, a submitted turn), and a caller that treats that as "nothing was submitted"
+    # would abandon it.
+    # The gateway is a loopback (or explicitly named) peer, never something to route through the
+    # user's HTTP(S) proxy; websockets>=14 reads HTTP_PROXY/HTTPS_PROXY by default and a proxy that
+    # cannot reach 127.0.0.1 turns every launch into a 10 s open timeout.
     try:
-        # The gateway is a loopback (or explicitly named) peer, never something to route through the
-        # user's HTTP(S) proxy; websockets>=14 reads HTTP_PROXY/HTTPS_PROXY by default and a proxy that
-        # cannot reach 127.0.0.1 turns every launch into a 10 s open timeout.
-        async with connect(url, subprotocols=protocols, open_timeout=10, max_size=8 * 1024 * 1024,
-                           proxy=None) as ws:
-            if protocols and ws.subprotocol != GATEWAY_WS_PROTOCOL:
-                raise GatewayClientError("Gateway protocol mismatch; update/restart required")
-            async with GatewayClient(ws) as client:
-                yield client
-    except GatewayClientError:
-        raise
+        ws = await connect(url, subprotocols=protocols, open_timeout=10, max_size=8 * 1024 * 1024,
+                           proxy=None)
     except (OSError, TimeoutError) as exc:
         raise GatewayClientError("Gateway connection failed; no local fallback") from exc
+    try:
+        if protocols and ws.subprotocol != GATEWAY_WS_PROTOCOL:
+            raise GatewayClientError("Gateway protocol mismatch; update/restart required")
+        async with GatewayClient(ws) as client:
+            yield client
+    finally:
+        with suppress(Exception):
+            await ws.close()

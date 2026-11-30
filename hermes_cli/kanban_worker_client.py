@@ -9,6 +9,7 @@ except ModuleNotFoundError as exc:
 
 import asyncio
 import os
+from contextlib import suppress
 from pathlib import Path
 import sys
 import time
@@ -32,26 +33,56 @@ def admission_answer_budget():
     return lock_wait + ADMISSION_ANSWER_MARGIN_S
 
 
+# A transient owner blip before anything is submitted is retried on a bounded ladder: the worker
+# exits because the owner is really refusing, not because a restart window caught the dial.
+_DIAL_RETRY_ATTEMPTS = 3
+_DIAL_RETRY_DELAY_S = 2.0
+# Bounded resilience for receipt polling after ``kanban.run`` is accepted: a transient gateway
+# blip must not kill a worker whose run the owner already admitted (that exit parked the card and
+# delayed it ~2h until give_up). A failed poll is retried on a fresh owner connection, always with
+# the accepted run's own session_id/admission_id — ``kanban.run`` is never resent (the owner may
+# already have admitted; a resend asks it to admit again) and there is no local fallback (the
+# owner owns the run). Past the bound the worker exits and the owner's TTL reclaim retains the
+# run, exactly like an ``unknown`` receipt.
+_RECEIPT_POLL_FAILURE_BUDGET = 5
+_RECEIPT_POLL_RETRY_DELAY_S = 2.0
+_RECEIPT_POLL_EXHAUSTED = 'Kanban receipt polling exhausted its retries; execution retained by owner'
+
+
 async def run(params, board_db):
     from hermes_cli.gateway_client import connect_gateway, GatewayClientError, GatewayUnavailableError
     if os.environ.get('HERMES_TUI_GATEWAY_URL'):
         raise GatewayClientError('Kanban requires the assigned local profile owner')
     deadline = time.monotonic() + OWNER_WAIT_S
+    # Only the dial is retried here, and only while nothing is submitted: a retry before
+    # ``kanban.run`` is answered can never run the claim twice. Every error from the claim itself
+    # (the admission answer, receipt polling) is that claim's outcome and escapes untouched — an
+    # ambiguous admission is never re-submitted.
+    attempts = 0
     while True:
+        cm = connect_gateway()
         try:
-            async with connect_gateway() as client:
-                # kanban.run subscribes this socket to the card's session, but only receipts matter
-                # here: discard the turn's events, or they fill the client's bounded queue and its
-                # reader stops, with the next receipt behind it.
-                drain = asyncio.create_task(_discard(client.events))
-                try:
-                    return await _submit_claim(client, params, board_db)
-                finally:
-                    drain.cancel()
+            client = await cm.__aenter__()
         except GatewayUnavailableError as exc:
             if exc.state not in _TRANSIENT_OWNER_STATES or time.monotonic() >= deadline:
                 raise
             await asyncio.sleep(1)
+        except GatewayClientError:
+            attempts += 1
+            if attempts > _DIAL_RETRY_ATTEMPTS or time.monotonic() >= deadline:
+                raise
+            await asyncio.sleep(_DIAL_RETRY_DELAY_S)
+        else:
+            # kanban.run subscribes this socket to the card's session, but only receipts matter
+            # here: discard the turn's events, or they fill the client's bounded queue and its
+            # reader stops, with the next receipt behind it.
+            drain = asyncio.create_task(_discard(client.events))
+            try:
+                return await _submit_claim(client, params, board_db)
+            finally:
+                drain.cancel()
+                with suppress(Exception):
+                    await cm.__aexit__(*sys.exc_info())
 
 
 async def _discard(events):
@@ -72,9 +103,7 @@ async def _submit_claim(client, params, board_db):
     accepted = await client.rpc('kanban.run', _timeout=admission_answer_budget(), **dict(params, db=db))
     sid, receipt = accepted['session_id'], accepted['receipt']
     print(f'Session: {sid}', file=sys.stderr)
-    while receipt['status'] not in {'terminal', 'unknown'}:
-        await asyncio.sleep(.2)
-        receipt = await client.rpc('prompt.receipt', session_id=sid, admission_id=receipt['admission_id'])
+    receipt = await _await_receipt(client, sid, receipt)
     if receipt['status'] == 'unknown':
         raise GatewayClientError('Kanban execution unknown; retained by owner')
     from gateway.session_kanban import worker_result
@@ -83,6 +112,65 @@ async def _submit_claim(client, params, board_db):
     if result.get('last_output'):
         print(result['last_output'])
     return result.get('exit_code', 1)
+
+
+async def _await_receipt(client, sid, receipt):
+    """Poll the accepted run's receipt, surviving gateway blips (bug 2263): one lost poll, or a
+    socket the restart dropped, is retried on a fresh owner connection with the same
+    ``session_id``/``admission_id``. ``kanban.run`` is never resent and there is no local session
+    fallback; past the bounded budget the wait ends with the run retained by the owner, the same
+    outcome an ``unknown`` receipt books."""
+    from hermes_cli.gateway_client import connect_gateway, GatewayClientError, GatewayRPCError
+    from websockets.exceptions import ConnectionClosed
+    blips = (GatewayClientError, ConnectionClosed, OSError, TimeoutError)
+    spent = 0
+    live_cm = None  # a reconnect's own context, exited here so its reader task never leaks
+    try:
+        while True:
+            try:
+                while receipt['status'] not in {'terminal', 'unknown'}:
+                    await asyncio.sleep(.2)
+                    receipt = await client.rpc('prompt.receipt', session_id=sid,
+                                               admission_id=receipt['admission_id'])
+                return receipt
+            except GatewayRPCError:
+                raise  # the owner answered and refused: the claim's outcome, never a blip
+            except blips as exc:
+                spent += 1
+                if spent > _RECEIPT_POLL_FAILURE_BUDGET:
+                    raise GatewayClientError(_RECEIPT_POLL_EXHAUSTED) from exc
+                await asyncio.sleep(_RECEIPT_POLL_RETRY_DELAY_S)
+                if isinstance(exc, TimeoutError):
+                    # The answer was lost in transit; the socket may be alive — poll it again.
+                    continue
+                # Whatever socket just failed is closed before a fresh dial: a reconnect's own
+                # context closes its own, and the caller's is closed here (its context, run(),
+                # still exits normally — a second close on a closed socket is a no-op).
+                if live_cm is not None:
+                    with suppress(Exception):
+                        await live_cm.__aexit__(None, None, None)
+                    live_cm = None
+                else:
+                    with suppress(Exception):
+                        await client.websocket.close()
+                client = None
+                while client is None:
+                    cm = connect_gateway()
+                    try:
+                        client = await cm.__aenter__()
+                    except blips as exc:
+                        # A dial that fails while the owner is down spends the same budget, so a
+                        # host that stays unreachable ends the wait instead of polling forever.
+                        spent += 1
+                        if spent > _RECEIPT_POLL_FAILURE_BUDGET:
+                            raise GatewayClientError(_RECEIPT_POLL_EXHAUSTED) from exc
+                        await asyncio.sleep(_RECEIPT_POLL_RETRY_DELAY_S)
+                    else:
+                        live_cm = cm
+    finally:
+        if live_cm is not None:
+            with suppress(Exception):
+                await live_cm.__aexit__(None, None, None)
 
 
 def main():

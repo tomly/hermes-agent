@@ -16,6 +16,7 @@ from pathlib import Path
 import queue
 import sys
 import threading
+import time
 from hermes_dir_acl import make_user_dir
 
 logger = logging.getLogger(__name__)
@@ -336,7 +337,13 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
             try:
                 while self.journal['pending']:
                     entry = self.journal['pending'][0]
+                    started = time.monotonic()
                     result = self.rpc('worker.persist', **self.scope, **entry)
+                    # Latency observation (bug 2263): one line per persisted journal entry, for
+                    # the later review of what state.db growth costs a worker's transcript.
+                    logger.info('worker_persist_latency: %.3fs sequence=%s bytes=%d',
+                                time.monotonic() - started, entry['sequence'],
+                                len(json.dumps(entry, ensure_ascii=True).encode()))
                     candidate = dict(self.journal, pending=self.journal['pending'][1:])
                     candidate = self._compression_receipt_journal(candidate, result)
                     self._save(candidate)
