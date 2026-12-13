@@ -36,11 +36,16 @@ import subprocess
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Iterator, Optional
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional
 
 from agent.terminal_env_provider import TerminalEnvironmentProvider
 from hermes_scope import Principal, Scope
-from tools.environments.sandbox_scope import CrossAgentHandleRefused, ProcessRef, ProcessStream, SandboxIdentity
+
+if TYPE_CHECKING:
+    # Not module-level, for the same cold-start concurrent-import race as base_processes
+    # (Bug 2569): module-level edges into sandbox_scope deadlock CPython 3.14's _ModuleLock
+    # when threads import the two chains simultaneously. Runtime uses import below, in place.
+    from tools.environments.sandbox_scope import CrossAgentHandleRefused, ProcessRef, ProcessStream, SandboxIdentity
 
 STUB_BACKEND = "recording_sandbox"
 
@@ -117,6 +122,8 @@ class RecordingSandboxEnvironment:
 
     @staticmethod
     def _stream(name: str, proc: subprocess.Popen) -> ProcessStream:
+        from tools.environments.sandbox_scope import ProcessRef, ProcessStream
+
         assert proc.stdin is not None and proc.stdout is not None
         return ProcessStream(ref=ProcessRef("", name), stdin=proc.stdin, stdout=proc.stdout, poll=proc.poll)
 
@@ -140,6 +147,8 @@ class RecordingSandboxProvider(TerminalEnvironmentProvider):
 
     def create_environment(self, *, cwd: str, timeout: int, task_id: str = "default", image=None,
                            container_config=None, **kwargs: Any) -> Any:
+        from tools.environments.sandbox_scope import SandboxIdentity
+
         sandbox, scope = kwargs["sandbox"], kwargs["scope"]
         assert task_id == sandbox.key, "a hosted sandbox is created by its identity, never a task id"
         assert SandboxIdentity(scope.tenant, scope.agent) == sandbox
@@ -162,6 +171,8 @@ def call_tool(name: str, args: dict, *, task_id: str) -> dict:
 
 
 def _identity(scope: Scope) -> SandboxIdentity:
+    from tools.environments.sandbox_scope import SandboxIdentity
+
     return SandboxIdentity(scope.tenant, scope.agent)
 
 
@@ -201,6 +212,8 @@ def check_tools_address_own_sandbox(provider: RecordingSandboxProvider, a: Scope
 def check_foreign_handle_refused(provider: RecordingSandboxProvider, a: Scope, b: Scope) -> None:
     """An environment handle or a process reference that names another agent is refused, and the
     backend never sees the call."""
+    from tools.environments.sandbox_scope import CrossAgentHandleRefused
+
     with _bind(a):
         call_tool("terminal", {"command": "true"}, task_id="t")
         env_a = _env_for("t")

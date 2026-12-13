@@ -612,15 +612,25 @@ if not _pm_repair:
         print(f"hermes: source-update completion failed: {exc}; "
               "running with the previous dependencies — run `hermes update` to finish it",
               file=sys.stderr)
+    _deps_ready = True
     try:
         recover_if_needed(_root)
         activate_dependencies(_root)
     except (RuntimeError, OSError) as exc:
+        _deps_ready = False
         if isinstance(exc, PermissionError) and (message := install_state_permission_message(_root, exc)):
             print(f"hermes: {message}", file=sys.stderr)
             raise SystemExit(1) from None
         if command_argv(sys.argv[1:])[:1] != ["pm"]:
             print(f"hermes: {exc}; run `hermes pm repair`", file=sys.stderr)
             raise SystemExit(1) from None
+    # Cold-start prewarm (Bug 2569): threads spawned later race their first imports of the
+    # tools.environments cluster against the lazy sandbox_scope imports spread across the tool
+    # stack, and CPython 3.14's _ModuleLock detector kills the process with _DeadlockError.
+    # Load the chain once here, on the only thread that exists yet, so the later concurrent
+    # imports hit sys.modules. The surgical fix removes the module-level race edge; this is
+    # the fallback. Skipped on a degraded tree, where a pm command stays stdlib-only.
+    if _deps_ready:
+        import tools.environments
 install_happy_eyeballs_socket_connect()
 export_scratch_tmp_env()

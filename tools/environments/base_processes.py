@@ -20,9 +20,14 @@ import shlex
 import subprocess
 import threading
 import uuid
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
-from tools.environments.sandbox_scope import ProcessRef, ProcessStream
+if TYPE_CHECKING:
+    # Not module-level: a module-level edge into sandbox_scope makes every cold-start thread
+    # that imports anything in tools.environments race the threads lazily importing
+    # sandbox_scope itself, and CPython 3.14's _ModuleLock detector kills the process with
+    # _DeadlockError (Bug 2569). The one runtime use is in _stream below.
+    from tools.environments.sandbox_scope import ProcessRef, ProcessStream
 
 logger = logging.getLogger("tools.environments")
 
@@ -180,5 +185,7 @@ class LongLivedProcessMixin:
 
     @staticmethod
     def _stream(name: str, proc: subprocess.Popen) -> ProcessStream:
+        from tools.environments.sandbox_scope import ProcessRef, ProcessStream
+
         assert proc.stdin is not None and proc.stdout is not None  # spawned with both pipes
         return ProcessStream(ref=ProcessRef("", name), stdin=proc.stdin, stdout=proc.stdout, poll=proc.poll)
