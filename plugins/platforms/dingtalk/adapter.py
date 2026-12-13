@@ -83,6 +83,30 @@ def _is_sdk_incompat(exc: BaseException | None) -> bool:
     return False
 
 
+def _describe_root_cause(exc: BaseException) -> str:
+    """Flatten __cause__ / ExceptionGroup leaves so the underlying errno survives logging.
+
+    httpx surfaces transport failures as a bare ``ConnectError("All connection attempts
+    failed")``; the actual errno (e.g. ENOBUFS, EHOSTUNREACH) lives in the chained
+    cause or the anyio ExceptionGroup sub-exceptions and is otherwise lost, making
+    load-vs-VPN misattribution unprovable after the fact (Bug: 2026-12-08 DingTalk
+    outbound outage). Depth-capped and cycle-guarded — logging must never recurse.
+    """
+    parts: list[str] = []
+    stack: list[BaseException] = [exc]
+    seen: set[int] = set()
+    while stack and len(parts) < 6:
+        cur = stack.pop(0)
+        if id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        parts.append(f"{type(cur).__name__}: {cur}")
+        stack.extend(getattr(cur, "exceptions", ()) or ())
+        if cur.__cause__ is not None:
+            stack.append(cur.__cause__)
+    return " | ".join(parts)
+
+
 class _SdkLogGuard(logging.Filter):
     """Collapse repeated dingtalk_stream.client records; never raises on bad format args.
 
@@ -538,7 +562,11 @@ class DingTalkAdapter(BasePlatformAdapter):
         except httpx.TimeoutException:
             return SendResult(success=False, error="Timeout sending message to DingTalk")
         except Exception as e:
-            logger.error("[%s] Send error: %s", self.name, e)
+            # Log the flattened cause chain so the underlying errno survives — the bare anyio
+            # "All connection attempts failed" hides it. SendResult.error stays str(e) so
+            # classify_send_error / retry decisions keep their exact current semantics
+            # (changing it would flip the kind from unknown to transient for ConnectError texts).
+            logger.error("[%s] Send error: %s", self.name, _describe_root_cause(e))
             return SendResult(success=False, error=str(e))
 
     async def send_typing(self, chat_id: str, metadata=None) -> None:

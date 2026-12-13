@@ -1,5 +1,6 @@
 """Tests for DingTalk platform adapter."""
 import asyncio
+import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -132,6 +133,46 @@ class TestSend:
         payload = call_args[1]["json"]
         assert payload["msgtype"] == "markdown"
         assert payload["markdown"]["text"] == "Hello!"
+
+    @pytest.mark.asyncio
+    async def test_send_connect_failure_keeps_error_text_and_logs_root_cause(self, caplog):
+        """A connection failure must keep ``SendResult.error == str(exc)`` (classify_send_error /
+        retry decisions match on that exact text) while the flattened __cause__/ExceptionGroup
+        chain — carrying the real errno — reaches the log (2026-12-08 outage post-mortem gap)."""
+        import httpx
+        from plugins.platforms.dingtalk.adapter import DingTalkAdapter
+
+        adapter = DingTalkAdapter(PlatformConfig(enabled=True))
+        exc = httpx.ConnectError("All connection attempts failed")
+        exc.__cause__ = ExceptionGroup(
+            "connect_tcp failed",
+            [OSError(65, "No route to host"), OSError(55, "Network is down")],
+        )
+        mock_client = AsyncMock()
+        mock_client.post = AsyncMock(side_effect=exc)
+        adapter._http_client = mock_client
+
+        with caplog.at_level(logging.ERROR, logger="plugins.platforms.dingtalk.adapter"):
+            result = await adapter.send(
+                "chat-123", "Hello!",
+                metadata={"session_webhook": "https://dingtalk.example/webhook"},
+            )
+
+        assert result.success is False
+        assert result.error == str(exc)  # unchanged text keeps the retry classification stable
+        text = "\n".join(r.getMessage() for r in caplog.records)
+        assert "All connection attempts failed" in text
+        assert "No route to host" in text  # errno 65 survived
+        assert "Network is down" in text  # errno 55 survived
+
+    def test_describe_root_cause_is_cycle_safe_and_depth_capped(self):
+        from plugins.platforms.dingtalk.adapter import _describe_root_cause
+
+        outer, inner = RuntimeError("outer"), RuntimeError("inner")
+        outer.__cause__, inner.__cause__ = inner, outer  # cycle: must not loop forever
+        out = _describe_root_cause(outer)
+        assert "outer" in out and "inner" in out
+        assert out.count("RuntimeError") <= 6
 
     @pytest.mark.asyncio
     async def test_send_image_renders_markdown_image(self):
